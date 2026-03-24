@@ -1,0 +1,17 @@
+# data
+*.jpeg
+
+# macOS
+*.DS_Store
+
+# vim
+*.swp
+
+# vscode
+*.vscode
+
+# pycache
+__pycache__/
+
+# pytest
+.pytest_cache/
