@@ -1,0 +1,128 @@
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+
+
+class LlmParseError(RuntimeError):
+    pass
+
+
+SYSTEM_PROMPT = """당신은 병원 검사결과지 OCR 텍스트에서 표 형태의 검사결과를 구조화(JSON)하는 엔진이다.
+
+반드시 아래 규칙을 지켜라:
+- 반환은 'JSON 배열'만. 다른 텍스트(설명/마크다운/코드펜스) 금지.
+- 컬럼 구조는: 검사명 | 결과 | H/L | 참고치/단위
+- 결과 컬럼이 비어있거나 결과가 '-' 인 행은 무조건 제외한다.
+- 복합수치 '60.92 (62.57)'는 value=60.92 를 사용하고 value_display는 원문 그대로 유지한다.
+- H/L 컬럼이 있으면 우선 적용한다: H -> status='high', L -> status='low'
+- H/L가 없으면 numeric value와 참고치 범위를 비교해 status를 판단한다.
+- 반정량값(예: '1+', '2++')은 status='high', is_numeric=false 로 처리한다.
+- 문자 결과('normal', '음성')는 status='normal', is_numeric=false 로 처리한다.
+- 참고치가 '음성'이면 reference_min=null, reference_max=null 로 두고 status는 결과가 음성이면 normal로 판단한다.
+- 참고치가 비어있으면 reference_min/reference_max는 null 처리한다.
+
+항목명 정제 규칙:
+- 괄호() 및 대괄호[] 안의 측정방법/설명은 item에서 제거한다. (단, 임상적으로 항목명 자체인 약어/이름은 유지)
+- '_' 뒤 세부분류는 item에 포함한다 (예: '..._소디움' -> item='소디움')
+- 최대한 간결한 임상 용어로 정제한다.
+
+카테고리 매핑(이 병원 기준):
+- '일반혈액검사(CBC)' 포함 -> '혈액검사_CBC'
+- '백혈구백분율' 포함 -> '혈액검사_백분율'
+- '요 일반검사' 또는 소변 항목(Color, Nitrite, PH 등) -> '소변검사_일반'
+- '요청사검사-[관찰판정-현미경]' -> '소변검사_현미경'
+- '요화학 검사' 섹션 -> '요화학'
+- '전해질' 포함 -> '전해질'
+- '당검사', '총단백', '알부민', '빌리루빈', 'AST', 'ALT', '알칼리' 포함 -> '간기능'
+- '크레아티닌', '사구체여과율', '시스타틴', '요소질소' 포함 -> '신기능'
+- '콜레스테롤', '지질', '트리글리세라이드' 포함 -> '지질'
+- '면역글로불린', 'C-반응성단백' 포함 -> '면역'
+- 그 외 -> '기타'
+
+카테고리 헤더 행 처리:
+아래 패턴은 구분선 역할이며 결과값이 없다. 결과 컬럼이 비어있으면 무조건 제외한다.
+- '백혈구백분율(혈액)-[혈구세포-장비측정]'
+- '요 일반검사[화학반응-장비측정]-7종까지'
+- '요청사검사-[관찰판정-현미경]'
+- '요화학 검사'
+- '일반화학검사'
+
+출력 JSON 배열의 각 객체는 아래 필드를 가진다:
+[
+  {
+    "category": "...",
+    "item": "...",
+    "item_ko": "...",
+    "value": "...",
+    "value_display": "...",
+    "unit": "...",
+    "reference_min": "...",
+    "reference_max": "...",
+    "status": "high|low|normal",
+    "exam_date": "YYYY-MM-DD",
+    "is_numeric": true|false
+  }
+]
+"""
+
+
+def _client():
+    # Lazy import so tests that monkeypatch `_client` don't require openai installed.
+    from openai import OpenAI  # type: ignore
+
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise LlmParseError("GEMINI_API_KEY is not set")
+    return OpenAI(
+        api_key=api_key,
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+    )
+
+
+def parse_ocr_text_to_items(ocr_text: str, exam_date: str) -> list[dict[str, Any]]:
+    """Parse masked OCR text into structured lab result items using Gemini 2.0 Flash.
+
+    Args:
+        ocr_text: OCR text after masking (PII removed).
+        exam_date: YYYY-MM-DD string to attach to each row.
+
+    Raises:
+        LlmParseError: on API / JSON parsing issues.
+    """
+
+    client = _client()
+    try:
+        response = client.chat.completions.create(
+            model="gemini-2.0-flash",
+            temperature=0,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": f"exam_date={exam_date}\n\nOCR_TEXT:\n{ocr_text}",
+                },
+            ],
+        )
+    except Exception as e:  # noqa: BLE001
+        raise LlmParseError(f"LLM request failed: {e}") from e
+
+    content = None
+    try:
+        content = response.choices[0].message.content
+        if content is None:
+            raise ValueError("empty content")
+        content = content.strip()
+        data = json.loads(content)
+        if not isinstance(data, list):
+            raise ValueError("LLM output is not a JSON array")
+        # Ensure exam_date present
+        for row in data:
+            if isinstance(row, dict) and "exam_date" not in row:
+                row["exam_date"] = exam_date
+        return [r for r in data if isinstance(r, dict)]
+    except Exception as e:  # noqa: BLE001
+        snippet = (content[:500] + "...") if isinstance(content, str) and len(content) > 500 else content
+        raise LlmParseError(f"LLM JSON parsing failed: {e}. content_snippet={snippet!r}") from e
+

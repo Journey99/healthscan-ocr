@@ -1,5 +1,11 @@
 # data
 *.jpeg
+.env
+db/*.db
+db/*.sqlite
+db/*.sqlite3
+data/results/*
+!data/results/.gitkeep
 
 # macOS
 *.DS_Store
