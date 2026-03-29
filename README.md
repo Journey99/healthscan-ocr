@@ -1,12 +1,12 @@
 # healthscan-ocr
 
-혈액·소변·요화학·면역 검사 결과지 사진(여러 장)을 업로드하면 **PaddleOCR(한국어)** + **Gemini 2.0 Flash 파싱**으로 항목/수치를 추출하고, 날짜별·항목별 표 및 추이 그래프를 보여주는 **Streamlit 웹앱**입니다.
+혈액·소변·요화학·면역 검사 결과지 사진(여러 장)을 업로드하면 **PaddleOCR(한국어)** + **Groq LLM 파싱**으로 항목/수치를 추출하고, 날짜별·항목별 표 및 추이 그래프를 보여주는 **Streamlit 웹앱**입니다.
 
 ## 실행 (Docker Compose)
 
 1) `.env` 생성
 
-2) `.env`에 `GEMINI_API_KEY` 입력
+2) `.env`에 `GROQ_API_KEY` 입력
 
 3) 실행
 
@@ -22,7 +22,7 @@ docker-compose up --build
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-export GEMINI_API_KEY=... # 또는 .env 사용
+export GROQ_API_KEY=... # 또는 .env 사용
 streamlit run app/streamlit_app.py
 ```
 

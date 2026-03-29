@@ -35,8 +35,26 @@ class _FakeClient:
         self.chat = _FakeChat(content)
 
 
+class _FailingCompletions:
+    def create(self, **kwargs):  # noqa: ANN003
+        raise RuntimeError(
+            "Error code: 429 - {'error': {'code': 429, 'message': "
+            "'You exceeded your current quota. Quota exceeded for metric.'}}"
+        )
+
+
+class _FailingChat:
+    def __init__(self):
+        self.completions = _FailingCompletions()
+
+
+class _FailingClient:
+    def __init__(self):
+        self.chat = _FailingChat()
+
+
 def test_parse_ocr_text_to_items_parses_json_array(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GEMINI_API_KEY", "dummy")
+    monkeypatch.setenv("GROQ_API_KEY", "dummy")
 
     content = """
     [
@@ -63,8 +81,15 @@ def test_parse_ocr_text_to_items_parses_json_array(monkeypatch: pytest.MonkeyPat
 
 
 def test_parse_ocr_text_to_items_raises_on_non_json(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GEMINI_API_KEY", "dummy")
+    monkeypatch.setenv("GROQ_API_KEY", "dummy")
     monkeypatch.setattr(parser, "_client", lambda: _FakeClient("NOT JSON"))
     with pytest.raises(parser.LlmParseError):
+        parser.parse_ocr_text_to_items("OCR TEXT", exam_date="2026-03-19")
+
+
+def test_parse_ocr_text_to_items_raises_clear_message_on_quota_exceeded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GROQ_API_KEY", "dummy")
+    monkeypatch.setattr(parser, "_client", lambda: _FailingClient())
+    with pytest.raises(parser.LlmParseError, match="quota exceeded"):
         parser.parse_ocr_text_to_items("OCR TEXT", exam_date="2026-03-19")
 

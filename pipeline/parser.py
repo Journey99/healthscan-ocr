@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from typing import Any
 
 
@@ -72,17 +73,27 @@ def _client():
     # Lazy import so tests that monkeypatch `_client` don't require openai installed.
     from openai import OpenAI  # type: ignore
 
-    api_key = os.getenv("GEMINI_API_KEY")
+    api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
-        raise LlmParseError("GEMINI_API_KEY is not set")
+        raise LlmParseError("GROQ_API_KEY is not set")
     return OpenAI(
         api_key=api_key,
-        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        base_url="https://api.groq.com/openai/v1",
     )
 
 
+def _is_rate_limited(message: str) -> bool:
+    m = message.lower()
+    return "429" in m or "rate limit" in m or "quota" in m
+
+
+def _is_hard_quota_exceeded(message: str) -> bool:
+    m = message.lower()
+    return "exceeded your current quota" in m or "quota exceeded for metric" in m
+
+
 def parse_ocr_text_to_items(ocr_text: str, exam_date: str) -> list[dict[str, Any]]:
-    """Parse masked OCR text into structured lab result items using Gemini 2.0 Flash.
+    """Parse masked OCR text into structured lab result items using Groq.
 
     Args:
         ocr_text: OCR text after masking (PII removed).
@@ -93,20 +104,39 @@ def parse_ocr_text_to_items(ocr_text: str, exam_date: str) -> list[dict[str, Any
     """
 
     client = _client()
-    try:
-        response = client.chat.completions.create(
-            model="gemini-2.0-flash",
-            temperature=0,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": f"exam_date={exam_date}\n\nOCR_TEXT:\n{ocr_text}",
-                },
-            ],
-        )
-    except Exception as e:  # noqa: BLE001
-        raise LlmParseError(f"LLM request failed: {e}") from e
+    max_retries = int(os.getenv("LLM_MAX_RETRIES", "3"))
+    response = None
+    last_err: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            response = client.chat.completions.create(
+                model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+                temperature=0,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {
+                        "role": "user",
+                        "content": f"exam_date={exam_date}\n\nOCR_TEXT:\n{ocr_text}",
+                    },
+                ],
+            )
+            break
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            msg = str(e)
+            # Quota exhaustion needs user action; retrying is not useful.
+            if _is_hard_quota_exceeded(msg):
+                raise LlmParseError(
+                    "LLM request failed: Groq API quota/rate limit exceeded. "
+                    "Please check your Groq usage limits."
+                ) from e
+            # For short-term rate limiting, retry with exponential backoff.
+            if _is_rate_limited(msg) and attempt < max_retries:
+                time.sleep(1.5 * (2**attempt))
+                continue
+            raise LlmParseError(f"LLM request failed: {e}") from e
+    if response is None:
+        raise LlmParseError(f"LLM request failed: {last_err}")
 
     content = None
     try:

@@ -161,7 +161,7 @@ def _run_pipeline(images: list[Image.Image], exam_date: str, progress: st.delta_
         progress.info(f"[{idx}/{len(images)}] 개인정보 마스킹 중...")
         masked = mask_personal_info(ocr_text).text
 
-        progress.info(f"[{idx}/{len(images)}] 파싱 중(Gemini)...")
+        progress.info(f"[{idx}/{len(images)}] 파싱 중(Groq)...")
         items = parse_ocr_text_to_items(masked, exam_date=exam_date)
         all_items.extend(items)
 
