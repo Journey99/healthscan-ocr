@@ -118,6 +118,12 @@ def save_results(items: list[dict]) -> None:
     if not rows:
         return
 
+    # Same batch / multiple images can repeat (exam_date, item); keep last row.
+    dedup: dict[tuple[Any, Any], dict[str, Any]] = {}
+    for r in rows:
+        dedup[(r["exam_date"], r["item"])] = r
+    rows = list(dedup.values())
+
     stmt = sqlite_insert(LabResult).values(rows)
     update_cols = {
         c.name: getattr(stmt.excluded, c.name)

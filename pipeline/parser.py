@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from typing import Any
 
 
-class LlmParseError(RuntimeError):
+class LlmParseError(Exception):
     pass
 
 
@@ -24,7 +25,13 @@ SYSTEM_PROMPT = """당신은 병원 검사결과지 OCR 텍스트에서 표 형�
 - 참고치가 '음성'이면 reference_min=null, reference_max=null 로 두고 status는 결과가 음성이면 normal로 판단한다.
 - 참고치가 비어있으면 reference_min/reference_max는 null 처리한다.
 
-항목명 정제 규칙:
+항목명 정규화 규칙 (text_normalized):
+- 사용자 메시지에 "표준 항목명 참고 목록 (text_normalized 후보)" 블록이 제공된다. 이 목록은 앱에서 미리 정의한 표준 검사명이다.
+- OCR에 보이는 검사명과 의미상 가장 가까운 항목을 이 목록에서 고른다. 고른 경우 `item` 필드에는 반드시 그 목록의 문자열을 그대로 쓴다.
+- `item_ko`는 선택한 `item`과 동일한 한글 표기를 쓴다 (목록 문자열을 그대로 사용). 목록에 없는 항목만 아래 정제 규칙으로 `item`/`item_ko`를 직접 정한다.
+- 참고 목록이 비어 있거나, 목록에 맞는 항목이 없거나 OCR만으로는 매칭할 수 없을 때: OCR 원문을 정제해 `item`에 넣고 `item_ko`는 동일하거나 짧은 한글명으로 판단한다.
+
+항목명 정제 규칙 (목록에 없을 때만 적용):
 - 괄호() 및 대괄호[] 안의 측정방법/설명은 item에서 제거한다. (단, 임상적으로 항목명 자체인 약어/이름은 유지)
 - '_' 뒤 세부분류는 item에 포함한다 (예: '..._소디움' -> item='소디움')
 - 최대한 간결한 임상 용어로 정제한다.
@@ -92,6 +99,101 @@ def _is_hard_quota_exceeded(message: str) -> bool:
     return "exceeded your current quota" in m or "quota exceeded for metric" in m
 
 
+def _canonical_names_reference() -> str:
+    """normalize.py 표준 항목명 목록 — LLM이 item/item_ko를 맞출 참고 텍스트."""
+
+    from pipeline.normalize import get_all_canonical_names
+
+    return "\n".join(sorted(get_all_canonical_names()))
+
+
+def _build_user_message(ocr_text: str, exam_date: str) -> str:
+    ref = _canonical_names_reference()
+    return (
+        "표준 항목명 참고 목록 (text_normalized 후보). "
+        "OCR 검사명과 매칭되면 item·item_ko는 여기 문자열을 우선 사용한다.\n\n"
+        f"{ref}\n\n"
+        "---\n\n"
+        f"exam_date={exam_date}\n\n"
+        f"OCR_TEXT:\n{ocr_text}"
+    )
+
+
+def _strip_code_fences(s: str) -> str:
+    s = s.strip()
+    if not s.startswith("```"):
+        return s
+    lines = s.split("\n")
+    if lines and lines[0].startswith("```"):
+        lines = lines[1:]
+    while lines and lines[-1].strip() == "```":
+        lines = lines[:-1]
+    return "\n".join(lines).strip()
+
+
+def _extract_json_array_string(s: str) -> str | None:
+    """First '[' to matching ']' (respects strings and escapes)."""
+    start = s.find("[")
+    if start == -1:
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(s)):
+        c = s[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+            if depth == 0:
+                return s[start : i + 1]
+    return None
+
+
+def _fix_trailing_commas(s: str) -> str:
+    prev = None
+    while prev != s:
+        prev = s
+        s = re.sub(r",\s*]", "]", s)
+        s = re.sub(r",\s*}", "}", s)
+    return s
+
+
+def _parse_llm_json_array(content: str) -> list[Any]:
+    """Parse a JSON array from model output; tolerate fences, preamble, trailing commas."""
+    s0 = _strip_code_fences(content.strip())
+    candidates: list[str] = []
+    if s0:
+        candidates.append(s0)
+    inner = _extract_json_array_string(s0)
+    if inner and inner not in candidates:
+        candidates.insert(0, inner)
+
+    last_err: Exception | None = None
+    for s in candidates:
+        for attempt in (s, _fix_trailing_commas(s)):
+            try:
+                data = json.loads(attempt)
+                if isinstance(data, list):
+                    return data
+                raise ValueError("LLM output is not a JSON array")
+            except (json.JSONDecodeError, TypeError) as e:
+                last_err = e
+    if last_err is not None:
+        raise last_err
+    raise json.JSONDecodeError("empty or unparseable", content, 0)
+
+
 def parse_ocr_text_to_items(ocr_text: str, exam_date: str) -> list[dict[str, Any]]:
     """Parse masked OCR text into structured lab result items using Groq.
 
@@ -114,10 +216,7 @@ def parse_ocr_text_to_items(ocr_text: str, exam_date: str) -> list[dict[str, Any
                 temperature=0,
                 messages=[
                     {"role": "system", "content": SYSTEM_PROMPT},
-                    {
-                        "role": "user",
-                        "content": f"exam_date={exam_date}\n\nOCR_TEXT:\n{ocr_text}",
-                    },
+                    {"role": "user", "content": _build_user_message(ocr_text, exam_date)},
                 ],
             )
             break
@@ -144,9 +243,7 @@ def parse_ocr_text_to_items(ocr_text: str, exam_date: str) -> list[dict[str, Any
         if content is None:
             raise ValueError("empty content")
         content = content.strip()
-        data = json.loads(content)
-        if not isinstance(data, list):
-            raise ValueError("LLM output is not a JSON array")
+        data = _parse_llm_json_array(content)
         # Ensure exam_date present
         for row in data:
             if isinstance(row, dict) and "exam_date" not in row:

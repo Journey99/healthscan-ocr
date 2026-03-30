@@ -24,6 +24,13 @@ def _get_ocr() -> PaddleOCR:
         _OCR_SINGLETON = PaddleOCR(
             lang="korean",
             use_textline_orientation=True,
+            # 소수점·쉼 작은 글자: 검출 민감도↑, 박스 확장↑ (숫자·점이 한 박스에 들어가게)
+            det_db_thresh=0.22,
+            det_db_box_thresh=0.45,
+            det_db_unclip_ratio=2.2,
+            det_limit_side_len=1280,
+            rec_batch_num=6,
+            max_text_length=25,
         )
     return _OCR_SINGLETON
 
@@ -70,8 +77,29 @@ def run_ocr(image_bgr: np.ndarray) -> OcrResult:
     return OcrResult(texts=texts, raw=raw)
 
 
+def normalize_decimal_separators(text: str) -> str:
+    """Fix common lab-print patterns: comma as decimal separator (e.g. 12,45 -> 12.45).
+
+    Does not turn thousands separators into decimals: requires at most two digits after
+    the comma and no further digit immediately after (so 1,234 stays unchanged).
+    """
+
+    import re
+
+    def _sub(m: re.Match[str]) -> str:
+        return f"{m.group(1)}.{m.group(2)}"
+
+    return re.sub(r"(\d+),(\d{1,2})(?!\d)", _sub, text)
+
+
 def join_texts(texts: Iterable[str]) -> str:
     """Join OCR lines into a single text blob."""
 
     return "\n".join([t.strip() for t in texts if str(t).strip()])
+
+
+def join_texts_normalized(texts: Iterable[str]) -> str:
+    """Join OCR lines and apply light numeric punctuation fixes."""
+
+    return normalize_decimal_separators(join_texts(texts))
 

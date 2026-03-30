@@ -26,6 +26,18 @@ def _ensure_bgr(img: Image.Image | np.ndarray) -> np.ndarray:
     raise ValueError("Unsupported image type/shape")
 
 
+def _upscale_if_small(bgr: np.ndarray, min_side: int = 1000, max_scale: float = 2.5) -> np.ndarray:
+    """Low-res scans: enlarge so decimal points and thin strokes are easier to detect."""
+
+    h, w = bgr.shape[:2]
+    m = min(h, w)
+    if m >= min_side:
+        return bgr
+    scale = min(min_side / float(m), max_scale)
+    nh, nw = int(round(h * scale)), int(round(w * scale))
+    return cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_CUBIC)
+
+
 def _rotate_bound(image: np.ndarray, angle_deg: float) -> np.ndarray:
     (h, w) = image.shape[:2]
     center = (w / 2.0, h / 2.0)
@@ -64,28 +76,29 @@ def _estimate_skew_angle(gray: np.ndarray) -> float:
 
 
 def preprocess_image(img: Image.Image | np.ndarray) -> PreprocessResult:
-    """Apply OpenCV preprocessing: deskew, denoise, and contrast enhancement (CLAHE)."""
+    """Apply OpenCV preprocessing: upscale if needed, deskew, denoise, CLAHE.
+
+    Avoids morphological OPEN on the final image: it can remove tiny blobs such as
+    decimal points that are detected as separate components.
+    """
 
     bgr = _ensure_bgr(img)
+    bgr = _upscale_if_small(bgr)
+
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-
-    # Denoise (preserve edges)
     denoised = cv2.bilateralFilter(gray, d=9, sigmaColor=75, sigmaSpace=75)
-
-    # Contrast enhancement
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     enhanced = clahe.apply(denoised)
 
-    # Deskew
     angle = _estimate_skew_angle(enhanced)
     if abs(angle) >= 0.5:
         bgr = _rotate_bound(bgr, angle)
 
-    # Light morphology to remove small noise
     g2 = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2))
-    opened = cv2.morphologyEx(g2, cv2.MORPH_OPEN, kernel, iterations=1)
-    bgr2 = cv2.cvtColor(opened, cv2.COLOR_GRAY2BGR)
+    denoised2 = cv2.bilateralFilter(g2, d=9, sigmaColor=75, sigmaSpace=75)
+    clahe2 = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+    enhanced2 = clahe2.apply(denoised2)
+    bgr2 = cv2.cvtColor(enhanced2, cv2.COLOR_GRAY2BGR)
 
     return PreprocessResult(image_bgr=bgr2, angle_deg=float(angle))
 

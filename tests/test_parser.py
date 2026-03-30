@@ -53,6 +53,33 @@ class _FailingClient:
         self.chat = _FailingChat()
 
 
+def test_parse_ocr_text_to_items_parses_markdown_fenced_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GROQ_API_KEY", "dummy")
+
+    content = """```json
+[
+  {
+    "category": "신기능",
+    "item": "Na",
+    "item_ko": "나트륨",
+    "value": "140",
+    "value_display": "140",
+    "unit": "mEq/L",
+    "reference_min": "135",
+    "reference_max": "145",
+    "status": "normal",
+    "exam_date": "2026-03-19",
+    "is_numeric": true
+  },
+]
+```""".strip()
+
+    monkeypatch.setattr(parser, "_client", lambda: _FakeClient(content))
+    items = parser.parse_ocr_text_to_items("OCR TEXT", exam_date="2026-03-19")
+    assert len(items) == 1
+    assert items[0]["item"] == "Na"
+
+
 def test_parse_ocr_text_to_items_parses_json_array(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GROQ_API_KEY", "dummy")
 
